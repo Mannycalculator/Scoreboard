@@ -10,6 +10,11 @@ const dateEl = document.getElementById("date");
 const prevEl = document.getElementById("prev");
 const nextEl = document.getElementById("next");
 const autoEl = document.getElementById("autorotate");
+const rotateSecsEl = document.getElementById("rotateSecs");
+
+// Rotation speed: remembered in this browser between visits
+try{ const saved = localStorage.getItem('rotateSecs'); if(saved && [...rotateSecsEl.options].some(o=>o.value===saved)) rotateSecsEl.value = saved; }catch{}
+function rotateMs(){ return (Number(rotateSecsEl.value)||15) * 1000; }
 const contentEl = document.getElementById("content");
 const tickerEl = document.getElementById("ticker");
 
@@ -28,7 +33,24 @@ function teamLogos(team){
 }
 function escapeHtml(s){ const map={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;', "'":'&#39;'}; return (s||"").replace(/[&<>\"']/g, ch => map[ch]); }
 function clearTimers(){ if (autorotateTimer) clearInterval(autorotateTimer); if (refreshTimer) clearInterval(refreshTimer); autorotateTimer = refreshTimer = null; }
-function startAutoRotate(){ if(!autoEl.checked || pages.length<=1) return; autorotateTimer=setInterval(()=>{ idx=(idx+1)%pages.length; render(); },7000); }
+function stopAutoRotate(){ if(autorotateTimer) clearInterval(autorotateTimer); autorotateTimer=null; }
+function startAutoRotate(){ stopAutoRotate(); if(!autoEl.checked || pages.length<=1) return; autorotateTimer=setInterval(()=>goToPage(idx+1), rotateMs()); }
+
+// Crossfade: the current games fade out and drift up, then the next ones fade in
+const FADE_OUT_MS = 500;
+let switching = false;
+function goToPage(next){
+  if(!pages.length || switching) return;
+  switching = true;
+  contentEl.classList.remove('swap-in');
+  contentEl.classList.add('swap-out');
+  setTimeout(()=>{
+    contentEl.classList.remove('swap-out');
+    idx = ((next % pages.length) + pages.length) % pages.length;
+    render();
+    switching = false;
+  }, FADE_OUT_MS);
+}
 function isAnyLive(){ return games.some(g=>g.statusName==='STATUS_IN_PROGRESS'); }
 function startAutoRefreshIfLive(){ if(!isAnyLive()) return; refreshTimer=setInterval(load,30000); }
 
@@ -288,7 +310,7 @@ function render(quiet=false){
   fitToScreen();
 
   // fade in (skip on silent refreshes so the screen doesn't flicker)
-  if(!quiet){ contentEl.classList.remove('swap-anim'); void contentEl.offsetWidth; contentEl.classList.add('swap-anim'); }
+  if(!quiet){ contentEl.classList.remove('swap-in'); void contentEl.offsetWidth; contentEl.classList.add('swap-in'); }
 
   // Live details for each game on screen
   shown.forEach(g=>{
@@ -340,8 +362,13 @@ function renderNBASituationBlock(s){
 }
 
 // listeners
-prevEl.addEventListener("click", ()=>{ if(!pages.length) return; idx=(idx-1+pages.length)%pages.length; render(); });
-nextEl.addEventListener("click", ()=>{ if(!pages.length) return; idx=(idx+1)%pages.length; render(); });
+// Manual prev/next also restarts the countdown so the next game gets its full time
+prevEl.addEventListener("click", ()=>{ goToPage(idx-1); startAutoRotate(); });
+nextEl.addEventListener("click", ()=>{ goToPage(idx+1); startAutoRotate(); });
+rotateSecsEl.addEventListener("change", ()=>{
+  try{ localStorage.setItem('rotateSecs', rotateSecsEl.value); }catch{}
+  startAutoRotate();
+});
 leagueEl.addEventListener("change", ()=>{ games=[]; idx=0; load(); });
 dateEl.addEventListener("change", ()=>{ games=[]; idx=0; load(); });
 autoEl.addEventListener("change", ()=>{ clearTimers(); render(true); startAutoRotate(); startAutoRefreshIfLive(); });
