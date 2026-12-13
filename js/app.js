@@ -13,15 +13,22 @@ const autoEl = document.getElementById("autorotate");
 const contentEl = document.getElementById("content");
 const tickerEl = document.getElementById("ticker");
 
-let idx = 0, games = [], autorotateTimer = null, refreshTimer = null;
+let idx = 0, games = [], pages = [], autorotateTimer = null, refreshTimer = null; // idx = current page
 
 // helpers
 function todayISO(){const d=new Date(); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);}
 function espnDateParam(iso){return (iso||todayISO()).replaceAll("-","");}
 function safeLogo(arr){ return (arr && arr.length) ? arr[0] : ""; }
+// Prefer the logo variant made for dark backgrounds, like Apple Sports
+function teamLogos(team){
+  const list = (team.logos||[]).filter(l=>l && l.href);
+  const dark = list.filter(l=>Array.isArray(l.rel) && l.rel.includes('dark'));
+  const ordered = [...dark, ...list.filter(l=>!dark.includes(l))].map(l=>l.href);
+  return ordered.length ? ordered : (team.logo ? [team.logo] : []);
+}
 function escapeHtml(s){ const map={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;', "'":'&#39;'}; return (s||"").replace(/[&<>\"']/g, ch => map[ch]); }
 function clearTimers(){ if (autorotateTimer) clearInterval(autorotateTimer); if (refreshTimer) clearInterval(refreshTimer); autorotateTimer = refreshTimer = null; }
-function startAutoRotate(){ if(!autoEl.checked || games.length<=1) return; autorotateTimer=setInterval(()=>{ idx=(idx+1)%games.length; render(); },7000); }
+function startAutoRotate(){ if(!autoEl.checked || pages.length<=1) return; autorotateTimer=setInterval(()=>{ idx=(idx+1)%pages.length; render(); },7000); }
 function isAnyLive(){ return games.some(g=>g.statusName==='STATUS_IN_PROGRESS'); }
 function startAutoRefreshIfLive(){ if(!isAnyLive()) return; refreshTimer=setInterval(load,30000); }
 
@@ -105,54 +112,113 @@ function mapEvent(e){
   const competitors=(c.competitors||[]).sort((a,b)=>a.homeAway.localeCompare(b.homeAway)); // away,home
   const [away,home]=competitors;
   const awayTeam=away?.team||{}, homeTeam=home?.team||{};
-
-  const logosAwayArr=(awayTeam.logos||[]).map(l=>l.href).filter(Boolean);
-  const logosHomeArr=(homeTeam.logos||[]).map(l=>l.href).filter(Boolean);
-  const logosAway=logosAwayArr.length?logosAwayArr:(awayTeam.logo?[awayTeam.logo]:[]);
-  const logosHome=logosHomeArr.length?logosHomeArr:(homeTeam.logo?[homeTeam.logo]:[]);
-
-  const linescoresAway=(away?.linescores||[]).map(x=>x.value??x.displayValue??"");
-  const linescoresHome=(home?.linescores||[]).map(x=>x.value??x.displayValue??"");
-
+  const side=(comp,team,fallback)=>({
+    name: team.displayName||team.name||fallback,
+    short: team.shortDisplayName||team.name||team.displayName||fallback,
+    abbr: team.abbreviation||"",
+    record: comp?.records?.[0]?.summary||"",
+    score: Number(comp?.score??0),
+    logos: teamLogos(team),
+    id: team.id
+  });
   return {
     id:e.id, league:leagueEl.value, date:(new Date(e.date)).toISOString(), name:e.name,
     venue:c.venue?.fullName||"", start:e.date, statusName:status.name, statusDetail:status.detail,
+    statusShort: status.shortDetail||status.detail||"",
     neutralSite: !!c.neutralSite,
-    away:{ name:awayTeam.displayName||awayTeam.name||"Away", abbr:awayTeam.abbreviation||"", record:away?.records?.[0]?.summary||"", score:Number(away?.score??0), logos:logosAway, id: awayTeam.id },
-    home:{ name:homeTeam.displayName||homeTeam.name||"Home", abbr:homeTeam.abbreviation||"", record:home?.records?.[0]?.summary||"", score:Number(home?.score??0), logos:logosHome, id: homeTeam.id },
-    linescores:{away:linescoresAway,home:linescoresHome}
+    away: side(away,awayTeam,"Away"),
+    home: side(home,homeTeam,"Home"),
+    linescores:{
+      away:(away?.linescores||[]).map(x=>x.value??x.displayValue??""),
+      home:(home?.linescores||[]).map(x=>x.value??x.displayValue??"")
+    }
   };
 }
 
 // load
 async function load(){
   clearTimers();
-  contentEl.innerHTML="Loading…";
   const league=leagueEl.value;
   const iso=dateEl.value||todayISO();
+  const refreshing = games.length > 0; // league/date changes clear games first
+  if(!refreshing) contentEl.innerHTML=`<div class="empty">Loading…</div>`;
   const url=`${endpoints[league]}?dates=${espnDateParam(iso)}`;
   try{
     const res=await fetch(url,{cache:'no-store'});
     const data=await res.json();
     games=(data.events||[]).map(mapEvent);
-    if(!games.length){ tickerEl.textContent=""; contentEl.innerHTML=`<div class="empty">No ${league.toUpperCase()} games on ${iso}.</div>`; return; }
-    idx=Math.min(idx,games.length-1);
-    render();
+    if(!games.length){ pages=[]; tickerEl.textContent=""; contentEl.style.zoom=1; contentEl.style.height=""; contentEl.innerHTML=`<div class="empty">No ${league.toUpperCase()} games on ${iso}.</div>`; return; }
+    buildPages();
+    idx = refreshing ? Math.min(idx,pages.length-1) : 0;
+    render(refreshing);
     startAutoRotate();
     startAutoRefreshIfLive();
   }catch(err){
-    contentEl.innerHTML=`<div class="empty">Error loading scores. ${err?.message||""}</div>`;
+    contentEl.innerHTML=`<div class="empty">Error loading scores. ${escapeHtml(err?.message||"")}</div>`;
   }
 }
 
-// render helpers
-function labelStatus(g){
-  const n=g.statusName||"";
-  if(n==='STATUS_SCHEDULED') return `Scheduled • ${new Date(g.start).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})}`;
-  if(n==='STATUS_IN_PROGRESS'){ return `LIVE • ${g.statusDetail||""}`; }
-  if(n==='STATUS_FINAL') return 'Final';
-  return g.statusDetail||'—';
+// ---- Pages: which games are on screen together ----
+// Landscape: one big game at a time. Portrait: as many games as fit
+// (stacked, like the Apple Sports list) without shrinking the text.
+const GAME_GAP = 28;        // px between stacked games (before scaling)
+const SCREEN_FILL = 0.95;   // use 95% of the screen
+const CARD_WIDTH = 860;     // matches .game width in styles.css
+const MIN_PORTRAIT_SCALE = 1.0;
+function isPortrait(){ return window.innerHeight > window.innerWidth; }
+
+function buildPages(){
+  pages = [];
+  if(!games.length) return;
+  if(!isPortrait()){ pages = games.map((_,i)=>[i]); return; }
+  // Measure every game card at natural size, off screen
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:absolute;left:-99999px;top:0;';
+  probe.innerHTML = games.map(gameCardHtml).join('');
+  document.body.appendChild(probe);
+  const heights = [...probe.children].map(el=>el.offsetHeight + 90); // room for live details
+  probe.remove();
+  const scale = Math.max(MIN_PORTRAIT_SCALE, window.innerWidth*SCREEN_FILL/CARD_WIDTH);
+  const room = window.innerHeight*SCREEN_FILL/scale;
+  let page = [], used = 0;
+  heights.forEach((h,i)=>{
+    const need = (page.length ? GAME_GAP : 0) + h;
+    if(page.length && used + need > room){ pages.push(page); page = []; used = 0; }
+    used += (page.length ? GAME_GAP : 0) + h;
+    page.push(i);
+  });
+  if(page.length) pages.push(page);
+  // Even out the pages (e.g. 3+3+2 instead of 4+3+1)
+  const perPage = Math.ceil(games.length / pages.length);
+  pages = [];
+  for(let i=0;i<games.length;i+=perPage) pages.push(games.slice(i,i+perPage).map((_,k)=>i+k));
 }
+
+function fitToScreen(){
+  const cards = [...contentEl.querySelectorAll('.game')];
+  if(!cards.length) return;
+  contentEl.style.zoom = 1;
+  contentEl.style.height = '';
+  const width = Math.max(...cards.map(c=>c.offsetWidth));
+  const total = cards.reduce((h,c)=>h+c.offsetHeight,0) + (cards.length-1)*GAME_GAP;
+  const scale = Math.min(window.innerWidth*SCREEN_FILL/width, window.innerHeight*SCREEN_FILL/total);
+  contentEl.style.zoom = scale;
+  contentEl.style.height = (window.innerHeight/scale) + 'px';
+}
+
+let resizeTimer = null;
+window.addEventListener('resize', ()=>{
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(()=>{
+    const firstGame = pages[idx]?.[0] ?? 0;
+    buildPages();
+    idx = Math.max(0, pages.findIndex(p=>p.includes(firstGame)));
+    clearTimers(); render(true); startAutoRotate(); startAutoRefreshIfLive();
+  }, 200);
+});
+
+// render helpers
+function timeLabel(g){ return new Date(g.start).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}); }
 
 function buildLinescoreTable(g){
   const a=g.linescores.away,h=g.linescores.home;
@@ -164,90 +230,76 @@ function buildLinescoreTable(g){
   return `
     <div class="linescore">
       <table class="table" role="table" aria-label="Line score">
-        <thead><tr><th class="teamcell">Team</th>${header}<th>Total</th></tr></thead>
+        <thead><tr><th class="teamcell"></th>${header}<th>T</th></tr></thead>
         <tbody>
-          <tr><td class="teamcell">${escapeHtml(g.away.abbr||g.away.name)}</td>${awayRow}<td><strong>${g.away.score}</strong></td></tr>
-          <tr><td class="teamcell">${escapeHtml(g.home.abbr||g.home.name)}</td>${homeRow}<td><strong>${g.home.score}</strong></td></tr>
+          <tr><td class="teamcell">${escapeHtml(g.away.abbr||g.away.short)}</td>${awayRow}<td class="total">${g.away.score}</td></tr>
+          <tr><td class="teamcell">${escapeHtml(g.home.abbr||g.home.short)}</td>${homeRow}<td class="total">${g.home.score}</td></tr>
         </tbody>
       </table>
     </div>`;
 }
 
-function render(){
-  if(!games.length) return;
-  const g=games[idx];
-  const isoDate=(g.date||"").slice(0,10);
-  tickerEl.textContent=`${g.league.toUpperCase()} • ${isoDate} • ${games.length} game${games.length>1?"s":""} • Showing ${idx+1}/${games.length}`;
-  const statusLabel=labelStatus(g);
-  const awayLogo=safeLogo(g.away.logos);
-  const homeLogo=safeLogo(g.home.logos);
-  const linescoreTable=buildLinescoreTable(g);
+function teamBlock(t){
+  const logo = safeLogo(t.logos);
+  return `<div class="g-team">
+    <div class="g-logo">${logo?`<img alt="" src="${logo}" />`:""}</div>
+    <div class="g-name">${escapeHtml(t.short)}</div>
+    <div class="g-rec">${escapeHtml(t.record||"")}</div>
+  </div>`;
+}
 
-  contentEl.innerHTML = `
-    <div class="row">
-      <div class="meta">
-        <span class="status">${statusLabel}</span>
-        ${g.venue?`<span>${escapeHtml(g.venue)}</span>`:""}
-        ${g.start?`<span>${new Date(g.start).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})}</span>`:""}
-      </div>
-      <div class="meta"><strong>${idx+1}</strong> / ${games.length}</div>
+function gameCardHtml(g){
+  const n = g.statusName||"";
+  const scheduled = n==='STATUS_SCHEDULED' || n==='STATUS_PRE';
+  const live = n==='STATUS_IN_PROGRESS' || n==='STATUS_HALFTIME' || n==='STATUS_END_PERIOD';
+  const final = n==='STATUS_FINAL' || /final/i.test(g.statusDetail||"");
+  let mid, midClass = '';
+  if(scheduled){ mid = timeLabel(g); midClass = 'sched'; }
+  else if(live){ mid = escapeHtml(g.statusShort || 'Live'); midClass = 'live'; }
+  else if(final){ mid = escapeHtml(g.statusShort || 'Final'); }
+  else { mid = escapeHtml(g.statusShort || '—'); }
+  // Like Apple Sports, the losing score is dimmed once the game is over
+  const awayDim = final && g.away.score < g.home.score;
+  const homeDim = final && g.home.score < g.away.score;
+  const score = (t,dim)=> scheduled ? '<div class="g-score"></div>' : `<div class="g-score ${dim?'dim':''}">${t.score}</div>`;
+  return `<article class="game" data-id="${escapeHtml(String(g.id))}">
+    <div class="g-main">
+      ${teamBlock(g.away)}
+      ${score(g.away, awayDim)}
+      <div class="g-mid ${midClass}">${mid}</div>
+      ${score(g.home, homeDim)}
+      ${teamBlock(g.home)}
     </div>
+    <div class="g-sit"></div>
+    ${scheduled ? '' : buildLinescoreTable(g)}
+    ${g.venue?`<div class="g-venue">${escapeHtml(g.venue)}</div>`:""}
+  </article>`;
+}
 
-    <div class="teams">
-      <div class="teamrow">
-        <div class="info">
-          <div class="logo">${awayLogo?`<img alt="${escapeHtml(g.away.abbr||g.away.name)}" src="${awayLogo}" />`:""}</div>
-          <div>
-            <div class="name">${escapeHtml(g.away.name)}</div>
-            <div class="record">${escapeHtml(g.away.record||"")}</div>
-          </div>
-        </div>
-        <div class="score">${g.away.score}</div>
-      </div>
+function render(quiet=false){
+  if(!games.length || !pages.length) return;
+  idx = ((idx % pages.length) + pages.length) % pages.length;
+  const shown = pages[idx].map(i=>games[i]);
+  const first = pages[idx][0]+1, last = pages[idx][pages[idx].length-1]+1;
+  const isoDate=(shown[0].date||"").slice(0,10);
+  tickerEl.textContent=`${shown[0].league.toUpperCase()} • ${isoDate} • ${games.length} game${games.length>1?"s":""} • Showing ${first===last?first:`${first}–${last}`} of ${games.length}`;
 
-      <div class="teamrow">
-        <div class="info">
-          <div class="logo">${homeLogo?`<img alt="${escapeHtml(g.home.abbr||g.home.name)}" src="${homeLogo}" />`:""}</div>
-          <div>
-            <div class="name">${escapeHtml(g.home.name)}</div>
-            <div class="record">${escapeHtml(g.home.record||"")}</div>
-          </div>
-        </div>
-        <div class="score">${g.home.score}</div>
-      </div>
-    </div>
+  contentEl.innerHTML = shown.map(gameCardHtml).join('');
+  fitToScreen();
 
-    <div id="situation"></div>
-    <div id="extra-situation"></div>
+  // fade in (skip on silent refreshes so the screen doesn't flicker)
+  if(!quiet){ contentEl.classList.remove('swap-anim'); void contentEl.offsetWidth; contentEl.classList.add('swap-anim'); }
 
-    ${linescoreTable}
-  `;
-
-  // trigger swap anim
-  contentEl.classList.remove('swap-anim'); void contentEl.offsetWidth; contentEl.classList.add('swap-anim');
-
-  // MLB live situation
-  if (g.league==='mlb' && g.statusName==='STATUS_IN_PROGRESS') {
-    loadSummary(g.id).then(data => {
-      const el = document.getElementById('situation');
-      if (el) el.innerHTML = renderSituationBlock(data.situation);
-    }).catch(()=>{});
-  } else { const el = document.getElementById('situation'); if (el) el.innerHTML = ""; }
-
-  // NFL live situation
-  if (g.league==='nfl' && g.statusName==='STATUS_IN_PROGRESS') {
-    loadSummaryNFL(g.id).then(data => {
-      const el2 = document.getElementById('extra-situation');
-      if (el2) el2.innerHTML = renderNFLSituationBlock(g, data.situation);
-    }).catch(()=>{});
-  } else if (g.league==='nba' && g.statusName==='STATUS_IN_PROGRESS') {
-    loadSummaryNBA(g.id).then(data => {
-      const el3 = document.getElementById('extra-situation');
-      if (el3) el3.innerHTML = renderNBASituationBlock(data.situation);
-    }).catch(()=>{});
-  } else {
-    const elx = document.getElementById('extra-situation'); if (elx) elx.innerHTML = "";
-  }
+  // Live details for each game on screen
+  shown.forEach(g=>{
+    if(g.statusName!=='STATUS_IN_PROGRESS') return;
+    const fill = html => {
+      const el = contentEl.querySelector(`.game[data-id="${CSS.escape(String(g.id))}"] .g-sit`);
+      if(el){ el.innerHTML = html; fitToScreen(); }
+    };
+    if(g.league==='mlb') loadSummary(g.id).then(d=>fill(renderSituationBlock(d.situation))).catch(()=>{});
+    else if(g.league==='nfl') loadSummaryNFL(g.id).then(d=>fill(renderNFLSituationBlock(g, d.situation))).catch(()=>{});
+  });
 }
 
 function renderSituationBlock(s){
@@ -274,8 +326,9 @@ function renderNFLSituationBlock(g, s){
   const poss = (s.possession && (g.home.abbr||g.home.name) && (g.away.abbr||g.away.name)) ?
       `Poss: ${(String(s.possession)===String(g.home.id) ? (g.home.abbr||g.home.name) : (String(s.possession)===String(g.away.id) ? (g.away.abbr||g.away.name) : ""))}`
       : "";
-  const parts = [q, clk, dd, spot, rz, poss].filter(Boolean);
-  return `<div class="situation nfl">${parts.map(p=>`<span class="badge">${p}</span>`).join(" ")}</div>`;
+  const parts = [dd, spot, poss].filter(Boolean).map(p=>`<span class="badge">${p}</span>`);
+  if(rz) parts.push(`<span class="badge alert">${rz}</span>`);
+  return parts.length ? `<div class="situation nfl">${parts.join(" ")}</div>` : "";
 }
 
 function renderNBASituationBlock(s){
@@ -287,11 +340,11 @@ function renderNBASituationBlock(s){
 }
 
 // listeners
-prevEl.addEventListener("click", ()=>{ if(!games.length) return; idx=(idx-1+games.length)%games.length; render(); });
-nextEl.addEventListener("click", ()=>{ if(!games.length) return; idx=(idx+1)%games.length; render(); });
-leagueEl.addEventListener("change", load);
-dateEl.addEventListener("change", load);
-autoEl.addEventListener("change", ()=>{ clearTimers(); render(); startAutoRotate(); startAutoRefreshIfLive(); });
+prevEl.addEventListener("click", ()=>{ if(!pages.length) return; idx=(idx-1+pages.length)%pages.length; render(); });
+nextEl.addEventListener("click", ()=>{ if(!pages.length) return; idx=(idx+1)%pages.length; render(); });
+leagueEl.addEventListener("change", ()=>{ games=[]; idx=0; load(); });
+dateEl.addEventListener("change", ()=>{ games=[]; idx=0; load(); });
+autoEl.addEventListener("change", ()=>{ clearTimers(); render(true); startAutoRotate(); startAutoRefreshIfLive(); });
 window.addEventListener("keydown", (e)=>{ if(e.key==='ArrowLeft') prevEl.click(); if(e.key==='ArrowRight') nextEl.click(); });
 
 // start
