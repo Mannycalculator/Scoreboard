@@ -109,9 +109,12 @@ select option{background:#0a1c45;color:#fff}
 
 .g-venue{margin-top:14px;text-align:center;color:var(--muted);font-size:18px}
 
-/* Fade swap animation */
-@keyframes fadeSwap{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-.swap-anim{animation:fadeSwap 1s ease both}
+/* Switching games: crossfade (fade out + drift up, then fade in from a soft blur) */
+@keyframes swapOut{from{opacity:1;transform:none;filter:none}to{opacity:0;transform:translateY(-14px) scale(.985);filter:blur(3px)}}
+@keyframes swapIn{from{opacity:0;transform:translateY(18px) scale(.985);filter:blur(6px)}to{opacity:1;transform:none;filter:none}}
+.swap-out{animation:swapOut .5s cubic-bezier(.4,0,1,1) both}
+.swap-in{animation:swapIn .9s cubic-bezier(.16,1,.3,1) both}
+@media (prefers-reduced-motion:reduce){.swap-out,.swap-in{animation-duration:.01s}}
 
 /* Hide scrollbars */
 *{scrollbar-width:none}
