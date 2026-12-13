@@ -36,20 +36,23 @@ function clearTimers(){ if (autorotateTimer) clearInterval(autorotateTimer); if 
 function stopAutoRotate(){ if(autorotateTimer) clearInterval(autorotateTimer); autorotateTimer=null; }
 function startAutoRotate(){ stopAutoRotate(); if(!autoEl.checked || pages.length<=1) return; autorotateTimer=setInterval(()=>goToPage(idx+1), rotateMs()); }
 
-// Crossfade: the current games fade out and drift up, then the next ones fade in
-const FADE_OUT_MS = 500;
+// Slide: a copy of the current games glides out to the left while the next
+// games glide in from the right, so the screen is never empty.
+const CROSSFADE_MS = 1100;   // matches .xfade-in / .xfade-out in styles.css
 let switching = false;
 function goToPage(next){
   if(!pages.length || switching) return;
   switching = true;
-  contentEl.classList.remove('swap-in');
-  contentEl.classList.add('swap-out');
-  setTimeout(()=>{
-    contentEl.classList.remove('swap-out');
-    idx = ((next % pages.length) + pages.length) % pages.length;
-    render();
-    switching = false;
-  }, FADE_OUT_MS);
+  const ghost = contentEl.cloneNode(true);
+  ghost.removeAttribute('id');
+  ghost.setAttribute('aria-hidden','true');
+  ghost.classList.remove('swap-in','xfade-in');
+  ghost.classList.add('ghost','xfade-out');
+  contentEl.after(ghost);
+  idx = ((next % pages.length) + pages.length) % pages.length;
+  render(true);
+  contentEl.classList.remove('xfade-in','swap-in'); void contentEl.offsetWidth; contentEl.classList.add('xfade-in');
+  setTimeout(()=>{ ghost.remove(); switching = false; }, CROSSFADE_MS);
 }
 function isAnyLive(){ return games.some(g=>g.statusName==='STATUS_IN_PROGRESS'); }
 function startAutoRefreshIfLive(){ if(!isAnyLive()) return; refreshTimer=setInterval(load,30000); }
@@ -310,7 +313,7 @@ function render(quiet=false){
   fitToScreen();
 
   // fade in (skip on silent refreshes so the screen doesn't flicker)
-  if(!quiet){ contentEl.classList.remove('swap-in'); void contentEl.offsetWidth; contentEl.classList.add('swap-in'); }
+  if(!quiet){ contentEl.classList.remove('swap-in','xfade-in'); void contentEl.offsetWidth; contentEl.classList.add('swap-in'); }
 
   // Live details for each game on screen
   shown.forEach(g=>{
